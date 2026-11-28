@@ -91,9 +91,22 @@ The MVP is a single Next.js application with API route handlers under
   - Provider credential management endpoints (design depends on the secret
     storage decision below).
 - **Background work:** See [Evaluation execution and Vercel](#10-vercel-deployment-considerations).
-  The API accepts a run request, validates and persists the experiment snapshot
-  and run record, then hands execution to the engine through a controlled
-  server-side entry point.
+  The API accepts a run request, validates ownership, and calls the
+  server-only `initialize_run` PostgreSQL RPC. That RPC atomically creates the
+  run, metric-configuration snapshots, and case snapshots before handing
+  execution to the engine through a controlled server-side entry point. The
+  browser cannot submit configuration snapshots or result rows.
+
+- **Controlled execution write path:** `POST /api/experiments/[id]/runs` is the
+  only browser-triggered execution entry point. The authenticated route derives
+  the user and project context from the server-side session, validates access,
+  and invokes the RPC through a server-only Supabase client. It then loads the
+  immutable run snapshot, invokes the server-only evaluation engine, and
+  persists status transitions, case results, metric results, and the aggregate
+  summary through a server-only execution repository. Execution tables grant
+  no direct `INSERT`, `UPDATE`, or execution-result `DELETE` capability to
+  `anon` or `authenticated` clients; reads remain subject to RLS. API routes do
+  not accept result payloads from the browser.
 
 ## 4. Standalone evaluation engine
 
@@ -206,15 +219,33 @@ and declares which inputs it needs.
 - An experiment stores its configuration: dataset reference (plus snapshot of
   cases at run time), application model config, metric configs, judge model
   config, and creation metadata.
-- Starting a run creates a `Run` record and an immutable configuration snapshot
-  (see [Evaluation result storage and regression tracking](#9-evaluation-result-storage-and-regression-tracking)).
+- Starting a run calls the `initialize_run` Supabase PostgreSQL RPC. The RPC
+  runs as one database transaction and derives all data from the authorized
+  experiment and dataset rows; the caller does not supply rows to insert. It
+  locks the experiment and dataset long enough to obtain a consistent view,
+  inserts the `runs` row, inserts one immutable `run_metric_configs` row per
+  configured metric, and inserts one immutable `run_results` row per dataset
+  case containing the full case snapshot. It returns the run ID and the
+  inserted snapshot IDs. Any error rolls back the complete initialization, so
+  a run cannot exist with only a partial set of metric configurations or case
+  snapshots.
+  The concrete RPC contract is
+  `initialize_run(p_project_id uuid, p_experiment_id uuid, p_user_id uuid)`
+  returning the new run ID and the inserted snapshot IDs. It is a
+  `SECURITY DEFINER` function with `SET search_path = public`; it verifies that
+  the supplied user owns the project and experiment before inserting anything.
+  `EXECUTE` is revoked from `anon` and `authenticated` and granted only to the
+  trusted server role. The API supplies only IDs derived from the authenticated
+  server-side session.
 - Execution flow (conceptual):
-  1. Load and validate experiment config.
-  2. Snapshot dataset cases into the run.
-  3. For each case: call the application adapter, then evaluate with each
+  1. Initialize the run through the transaction/RPC described above.
+  2. Mark the run `running` through the server-only execution repository.
+  3. For each pre-created case snapshot: call the application adapter, then evaluate with each
      configured metric (judge metrics use the judge adapter).
-  4. Persist per-case results and aggregate scores.
-  5. Mark the run complete or failed with an error summary.
+  4. Persist application output, metric results, and per-case status through
+     the server-only execution repository.
+  5. Persist the aggregate summary and mark the run `completed` or `failed`
+     through the same repository.
 - **Failure handling:** A single case failure should not discard all results.
   Persist per-case status (`passed`, `failed`, `error`) and continue where safe,
   subject to a bounded error count and provider rate limits.
@@ -239,12 +270,21 @@ Supabase PostgreSQL with RLS scoped to the owning user. All tables include
 - **`runs`** — `experiment_id` FK, `user_id`, `status` (`pending`, `running`,
   `completed`, `failed`), `started_at`, `finished_at`, `config_snapshot` JSONB,
   and aggregate summary JSONB. Many runs per experiment.
-- **`run_results`** — `run_id` FK, a full immutable snapshot of the dataset case
-  (`input_snapshot`, `expected_output_snapshot`, `case_metadata_snapshot`),
-  `application_output`, `status`, and `error` (nullable). Many results per run.
-- **`metric_results`** — `run_result_id` FK, `metric_name`, `score`, `details`
-  JSONB (rationale, judge output metadata), `error` (nullable). One row per
-  metric per case result.
+- **`run_metric_configs`** — `run_id` FK, `project_id`, `user_id`, the metric
+  identifier and its immutable configuration snapshot. Each row is owned by
+  the run and project. It must declare `UNIQUE (id, run_id, project_id,
+  user_id)` so it can be the target of the composite foreign key from
+  `metric_results`.
+- **`run_results`** — `run_id` FK, `project_id`, `user_id`, a full immutable
+  snapshot of the dataset case (`input_snapshot`, `expected_output_snapshot`,
+  `case_metadata_snapshot`), `application_output`, `status`, and `error`
+  (nullable). Many results per run.
+- **`metric_results`** — `run_result_id` FK, `run_metric_config_id`, `run_id`,
+  `project_id`, `user_id`, `metric_name`, `score`, `details` JSONB (rationale,
+  judge output metadata), and `error` (nullable). One row per metric per case
+  result. The metric configuration reference is enforced as
+  `FOREIGN KEY (run_metric_config_id, run_id, project_id, user_id) REFERENCES
+  run_metric_configs (id, run_id, project_id, user_id)`.
 
 Relationships:
 
@@ -255,26 +295,40 @@ datasets   1──* dataset_cases
 auth.users 1──* experiments
 datasets   1──* experiments
 experiments 1──* runs
+runs       1──* run_metric_configs
 runs       1──* run_results
 run_results 1──* metric_results
+run_metric_configs 1──* metric_results
 ```
 
 Notes:
 
 - `runs.config_snapshot` preserves the exact configuration used even if the
   experiment is later edited.
+- `run_metric_configs` preserves the exact metric configuration used by the
+  run; `metric_results` must reference it through the composite key containing
+  `run_id`, `project_id`, and `user_id`, preventing cross-run or cross-owner
+  metric associations.
 - `run_results` stores a full immutable snapshot of each dataset case rather
   than referencing a mutable `dataset_cases` row (see
   [Resolved decisions](#resolved-decisions)).
-- RLS policies restrict all reads/writes to rows where `user_id` matches the
-  authenticated user. The engine itself connects server-side with a trusted
-  role and receives only the data it needs.
+- RLS policies restrict reads to rows where `user_id` matches the authenticated
+  user. Direct writes to `runs`, `run_metric_configs`, `run_results`, and
+  `metric_results` are not granted to `anon` or `authenticated`; only the
+  server-side execution path can perform them. The engine itself connects
+  server-side with a trusted role and receives only the data it needs.
 
 ## 9. Evaluation result storage and regression tracking
 
 - Each run stores both per-case results (`run_results` + `metric_results`) and
   an aggregate summary on the `runs` row (e.g. average score per metric,
   pass/fail counts).
+- The server-only execution repository is the sole result-persistence path. It
+  validates that the run is owned by the authenticated request context, permits
+  only the expected `pending` → `running` → `completed`/`failed` transitions,
+  inserts immutable case and metric results tied to the pre-created snapshots,
+  and writes the final aggregate summary. Browser clients can request a run and
+  read authorized results, but cannot choose or alter execution-result rows.
 - Aggregate summaries are computed by the engine and stored at completion; the
   UI reads them directly rather than re-aggregating large result sets on every
   page load.
@@ -303,6 +357,13 @@ single HTTP request handler.
   within a single Vercel function request using bounded concurrency and a hard
   cap on cases per run, with a timeout guard that marks the run failed/incomplete
   if exceeded. There is no queue or separate worker in the MVP.
+- **Initialization and persistence boundary:** The function invokes the
+  server-only `initialize_run` PostgreSQL RPC before execution. The RPC is
+  exposed only to the trusted server role, uses a fixed `search_path`, checks
+  the supplied project/user ownership against database rows, and performs run,
+  metric-configuration, and case-snapshot inserts in one transaction. The same
+  trusted server boundary is required for all subsequent execution-result
+  writes; no browser Supabase client may call those write operations directly.
 - **Async path (deferred):** If runs outgrow the function limits, a queue/worker
   can be introduced later without changing the engine — only the trigger
   mechanism changes. This is explicitly out of scope for the MVP.
