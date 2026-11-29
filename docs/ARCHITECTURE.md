@@ -222,7 +222,8 @@ and declares which inputs it needs.
 - Starting a run calls the `initialize_run` Supabase PostgreSQL RPC. The RPC
   runs as one database transaction and derives all data from the authorized
   experiment and dataset rows; the caller does not supply rows to insert. It
-  locks the experiment and dataset long enough to obtain a consistent view,
+  locks the experiment and project, then locks the dataset with `FOR UPDATE`
+  and every selected case with `FOR SHARE` before copying any snapshot data,
   inserts the `runs` row, inserts one immutable `run_metric_configs` row per
   configured metric, and inserts one immutable `run_results` row per dataset
   case containing the full case snapshot. It returns the run ID and the
@@ -232,7 +233,7 @@ and declares which inputs it needs.
   The concrete RPC contract is
   `initialize_run(p_project_id uuid, p_experiment_id uuid, p_user_id uuid)`
   returning the new run ID and the inserted snapshot IDs. It is a
-  `SECURITY DEFINER` function with `SET search_path = public`; it verifies that
+  `SECURITY DEFINER` function with `SET search_path = ''`; it verifies that
   the supplied user owns the project and experiment before inserting anything.
   `EXECUTE` is revoked from `anon` and `authenticated` and granted only to the
   trusted server role. The API supplies only IDs derived from the authenticated
@@ -257,19 +258,25 @@ and declares which inputs it needs.
 ## 8. Database entities and relationships
 
 Supabase PostgreSQL with RLS scoped to the owning user. All tables include
-`id` (UUID), `created_at`, and `updated_at` unless noted. Ownership is via
-`user_id` referencing the auth user.
+`id` (UUID), `created_at`, and `updated_at` unless noted. `projects.owner_id`
+references the auth user; all project-owned rows carry `project_id` and
+`user_id` so composite foreign keys preserve the same ownership scope.
 
 - **`profiles`** — one row per auth user; display info and preferences.
-- **`datasets`** — `user_id`, `name`, `description`.
-- **`dataset_cases`** — `dataset_id` FK, `input` (text/JSON), `expected_output`
-  (nullable text/JSON), `metadata` (JSONB). Many cases per dataset.
-- **`experiments`** — `user_id`, `dataset_id` FK, `name`, `description`, and a
+- **`projects`** — `owner_id` FK to the auth user and a project name. The MVP
+  supports one owner per project.
+- **`datasets`** — `project_id`, `user_id`, `name`, `description`.
+- **`dataset_cases`** — `dataset_id`, `project_id`, and `user_id` composite FK,
+  `input` (text/JSON), optional `expected_output`, and `metadata` (JSONB). Many
+  cases per dataset.
+- **`experiments`** — `project_id`, `user_id`, `dataset_id` composite FK,
+  `name`, `description`, and a
   config JSONB column containing application model config, metric configs, and
   judge model config (validated with Zod).
-- **`runs`** — `experiment_id` FK, `user_id`, `status` (`pending`, `running`,
-  `completed`, `failed`), `started_at`, `finished_at`, `config_snapshot` JSONB,
-  and aggregate summary JSONB. Many runs per experiment.
+- **`runs`** — `experiment_id`, `project_id`, and `user_id` composite FK,
+  `status` (`pending`, `running`, `completed`, `failed`), `started_at`,
+  `finished_at`, `config_snapshot` JSONB, and aggregate summary JSONB. Many
+  runs per experiment.
 - **`run_metric_configs`** — `run_id` FK, `project_id`, `user_id`, the metric
   identifier and its immutable configuration snapshot. Each row is owned by
   the run and project. It must declare `UNIQUE (id, run_id, project_id,
@@ -283,16 +290,17 @@ Supabase PostgreSQL with RLS scoped to the owning user. All tables include
   `project_id`, `user_id`, `metric_name`, `score`, `details` JSONB (rationale,
   judge output metadata), and `error` (nullable). One row per metric per case
   result. The metric configuration reference is enforced as
-  `FOREIGN KEY (run_metric_config_id, run_id, project_id, user_id) REFERENCES
-  run_metric_configs (id, run_id, project_id, user_id)`.
+  `FOREIGN KEY (run_metric_config_id, run_id, project_id, user_id, metric_name)
+  REFERENCES run_metric_configs (id, run_id, project_id, user_id, metric_name)`.
 
 Relationships:
 
 ```text
-auth.users 1──* profiles
-auth.users 1──* datasets
+auth.users 1──1 profiles
+auth.users 1──* projects
+projects   1──* datasets
 datasets   1──* dataset_cases
-auth.users 1──* experiments
+projects   1──* experiments
 datasets   1──* experiments
 experiments 1──* runs
 runs       1──* run_metric_configs
@@ -312,11 +320,12 @@ Notes:
 - `run_results` stores a full immutable snapshot of each dataset case rather
   than referencing a mutable `dataset_cases` row (see
   [Resolved decisions](#resolved-decisions)).
-- RLS policies restrict reads to rows where `user_id` matches the authenticated
-  user. Direct writes to `runs`, `run_metric_configs`, `run_results`, and
-  `metric_results` are not granted to `anon` or `authenticated`; only the
-  server-side execution path can perform them. The engine itself connects
-  server-side with a trusted role and receives only the data it needs.
+- RLS policies restrict profile rows by `id`, project rows by `owner_id`, and
+  project-owned rows by `user_id`. Direct writes to `runs`,
+  `run_metric_configs`, `run_results`, and `metric_results` are not granted to
+  `anon` or `authenticated`; only the server-side execution path can perform
+  them. The engine itself connects server-side with a trusted role and receives
+  only the data it needs.
 
 ## 9. Evaluation result storage and regression tracking
 
